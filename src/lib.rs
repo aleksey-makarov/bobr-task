@@ -598,22 +598,26 @@ async fn controller_inner(
     );
 
     let mut rpc = RpcClient::connect(&config.rpc_socket, rpc_env).await?;
-    let (worker_session_id, prompt) = match record.worker_session_id.clone() {
-        Some(worker_session_id) => {
-            let prompt = build_followup_prompt(&record.request);
-            (worker_session_id, prompt)
+    let worker_session_id = record
+        .worker_session_id
+        .clone()
+        .unwrap_or_else(|| format!("bobr-task-{}", runtime_name(task_id)));
+    // session/state may report an idle chat from disk. Only session/new
+    // restores that chat into a restarted daemon before session/prompt.
+    let message_count = rpc
+        .session_new(&config.worker_alias, &worker_session_id, &workspace)
+        .await?;
+    let prompt = if record.worker_session_id.is_some() {
+        if message_count == 0 {
+            bail!("worker session '{worker_session_id}' has no history; refusing follow-up");
         }
-        None => {
-            let worker_session_id = format!("bobr-task-{}", runtime_name(task_id));
-            rpc.session_new(&config.worker_alias, &worker_session_id, &workspace)
-                .await?;
-            let _task_lock = store.lock_task(task_id)?;
-            record = store.read_record(task_id)?;
-            record.worker_session_id = Some(worker_session_id.clone());
-            store.write_record(&record)?;
-            let prompt = build_worker_prompt(&record.request);
-            (worker_session_id, prompt)
-        }
+        build_followup_prompt(&record.request)
+    } else {
+        let _task_lock = store.lock_task(task_id)?;
+        record = store.read_record(task_id)?;
+        record.worker_session_id = Some(worker_session_id.clone());
+        store.write_record(&record)?;
+        build_worker_prompt(&record.request)
     };
 
     let log_path = task_dir.join("controller.log");

@@ -2,11 +2,19 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::net::UnixStream;
 
 const SESSION_NOT_FOUND: i64 = -32000;
+
+#[derive(Deserialize)]
+struct SessionNewResult {
+    session_id: String,
+    agent_alias: String,
+    workspace_dir: PathBuf,
+    message_count: usize,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TurnComplete {
@@ -51,18 +59,30 @@ impl RpcClient {
         agent_alias: &str,
         session_id: &str,
         cwd: &Path,
-    ) -> Result<()> {
-        self.call(
-            "session/new",
-            json!({
-                "agent_alias": agent_alias,
-                "cwd": cwd,
-                "session_id": session_id,
-                "keep_siblings": true
-            }),
-        )
-        .await?;
-        Ok(())
+    ) -> Result<usize> {
+        let response = self
+            .call(
+                "session/new",
+                json!({
+                    "agent_alias": agent_alias,
+                    "cwd": cwd,
+                    "session_id": session_id,
+                    "keep_siblings": true
+                }),
+            )
+            .await?;
+        let opened: SessionNewResult =
+            serde_json::from_value(response).context("decode session/new response")?;
+        if opened.session_id != session_id || opened.agent_alias != agent_alias {
+            bail!("session/new returned an unexpected worker session for '{session_id}'");
+        }
+        if opened.workspace_dir != cwd {
+            bail!(
+                "session/new returned unexpected workspace '{}' for '{session_id}'",
+                opened.workspace_dir.display()
+            );
+        }
+        Ok(opened.message_count)
     }
 
     pub async fn session_state(&mut self, session_id: &str) -> Result<String> {
@@ -245,7 +265,14 @@ mod tests {
             assert_eq!(new["params"]["agent_alias"], "bobr_worker");
             assert_eq!(new["params"]["cwd"], "/task");
             assert_eq!(new["params"]["keep_siblings"], true);
-            send(&mut writer, json!({"jsonrpc":"2.0","id":2,"result":{}})).await;
+            send(
+                &mut writer,
+                json!({"jsonrpc":"2.0","id":2,"result":{
+                    "session_id":"worker","agent_alias":"bobr_worker",
+                    "workspace_dir":"/task","message_count":0
+                }}),
+            )
+            .await;
 
             let state = read_request(&mut lines).await;
             assert_eq!(state["method"], "session/state");

@@ -7,7 +7,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 
-fn write_task(task_root: &Path, task_id: &str, turn: u32, request: &str) {
+fn write_task(task_root: &Path, task_id: &str, turn: u32, request: &str, worker: Option<&str>) {
     let task_dir = task_root.join(task_id);
     fs::create_dir_all(task_dir.join("workspace/tmp")).unwrap();
     fs::write(
@@ -16,7 +16,7 @@ fn write_task(task_root: &Path, task_id: &str, turn: u32, request: &str) {
             "schema_version": 4,
             "id": task_id,
             "coordinator_session_id": "coordinator",
-            "worker_session_id": "worker",
+            "worker_session_id": worker,
             "controller_unit": "bobr-task-261112120000-continued-controller.service",
             "created_unix_ms": 0,
             "last_used_unix_ms": 0,
@@ -59,12 +59,38 @@ async fn send(stream: &mut BufReader<UnixStream>, value: Value) {
     stream.get_mut().flush().await.unwrap();
 }
 
+async fn open_worker(stream: &mut BufReader<UnixStream>, workspace: &Path, id: &str) -> Value {
+    let init = receive(stream).await;
+    assert_eq!(init["method"], "initialize");
+    let env = &init["params"]["env"];
+    assert_eq!(env["HOME"], json!(workspace));
+    assert_eq!(env["TMPDIR"], json!(workspace.join("tmp")));
+    assert_eq!(
+        env["PATH"],
+        format!(
+            "{0}/.local/bin:{0}/.cargo/bin:/run/wrappers/bin:/nix/store/agent/bin",
+            workspace.display()
+        )
+    );
+    send(stream, json!({"jsonrpc":"2.0","id":init["id"],"result":{}})).await;
+    let open = receive(stream).await;
+    assert_eq!(open["method"], "session/new");
+    assert_eq!(open["params"]["session_id"], id);
+    assert_eq!(open["params"]["agent_alias"], "bobr_worker");
+    assert_eq!(open["params"]["cwd"], json!(workspace));
+    assert_eq!(open["params"]["keep_siblings"], true);
+    json!({"jsonrpc":"2.0","id":open["id"],"result":{
+        "session_id":id,"agent_alias":"bobr_worker","workspace_dir":workspace,
+        "message_count":2
+    }})
+}
+
 #[tokio::test]
 async fn continue_advances_the_turn_and_starts_the_existing_task() {
     let dir = tempdir().unwrap();
     let task_root = dir.path().join("tasks");
     let task_id = "261112120000.continued";
-    write_task(&task_root, task_id, 1, "first request");
+    write_task(&task_root, task_id, 1, "first request", Some("worker"));
     write_result(&task_root, task_id, 1, "first request");
 
     let systemctl = dir.path().join("systemctl");
@@ -173,24 +199,21 @@ async fn continue_advances_the_turn_and_starts_the_existing_task() {
 }
 
 #[tokio::test]
-async fn followup_controller_reuses_the_worker_session() {
+async fn followup_controller_reopens_the_worker_session_before_prompting() {
     let dir = tempdir().unwrap();
     let task_root = dir.path().join("tasks");
     let task_id = "261112120000.continued";
-    write_task(&task_root, task_id, 2, "inspect the tests");
+    write_task(&task_root, task_id, 2, "inspect the tests", Some("worker"));
     write_result(&task_root, task_id, 1, "first request");
 
+    let workspace = task_root.join(task_id).join("workspace");
     let socket = dir.path().join("rpc.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
-        let initialize = receive(&mut stream).await;
-        send(
-            &mut stream,
-            json!({"jsonrpc":"2.0","id":initialize["id"],"result":{}}),
-        )
-        .await;
+        let opened = open_worker(&mut stream, &workspace, "worker").await;
+        send(&mut stream, opened).await;
         let prompt = receive(&mut stream).await;
         assert_eq!(prompt["method"], "session/prompt");
         assert_eq!(prompt["params"]["session_id"], "worker");
@@ -208,6 +231,7 @@ async fn followup_controller_reuses_the_worker_session() {
             }}),
         )
         .await;
+        assert_eq!(stream.read_line(&mut String::new()).await.unwrap(), 0);
     });
 
     let output = Command::new(env!("CARGO_BIN_EXE_bobr-task"))
@@ -247,11 +271,71 @@ async fn followup_controller_reuses_the_worker_session() {
 }
 
 #[tokio::test]
+async fn followup_stops_before_prompt_when_restore_fails_or_returns_the_wrong_chat() {
+    for (failure, expected) in [
+        ("rpc", "Session not found"),
+        ("empty", "no history"),
+        ("session_id", "unexpected worker session"),
+        ("agent_alias", "unexpected worker session"),
+        ("workspace_dir", "unexpected workspace"),
+    ] {
+        let dir = tempdir().unwrap();
+        let task_root = dir.path().join("tasks");
+        let task_id = "261112120000.continued";
+        write_task(&task_root, task_id, 2, "inspect the tests", Some("worker"));
+        write_result(&task_root, task_id, 1, "first request");
+        let workspace = task_root.join(task_id).join("workspace");
+        let socket = dir.path().join("rpc.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut reply = open_worker(&mut stream, &workspace, "worker").await;
+            match failure {
+                "rpc" => {
+                    reply = json!({"jsonrpc":"2.0","id":reply["id"],
+                        "error":{"code":-32000,"message":"Session not found"}});
+                }
+                "empty" => reply["result"]["message_count"] = json!(0),
+                field => reply["result"][field] = json!("other"),
+            }
+            send(&mut stream, reply).await;
+            assert_eq!(stream.read_line(&mut String::new()).await.unwrap(), 0);
+        });
+        let output = Command::new(env!("CARGO_BIN_EXE_bobr-task"))
+            .args(["controller", task_id])
+            .env("ZEROCLAW_RPC_SOCKET", &socket)
+            .env("BOBR_TASK_ROOT", &task_root)
+            .env(
+                "BOBR_TASK_BASE_PATH",
+                "/run/wrappers/bin:/nix/store/agent/bin",
+            )
+            .output()
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(!output.status.success());
+        let result: Value = serde_json::from_slice(
+            &fs::read(task_root.join(task_id).join("result.0002.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["outcome"], "failed");
+        assert!(
+            result["content"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cancelled_controller_turn_clears_the_current_task() {
     let dir = tempdir().unwrap();
     let task_root = dir.path().join("tasks");
     let task_id = "261112120000.cancelled";
-    write_task(&task_root, task_id, 1, "cancel this turn");
+    write_task(&task_root, task_id, 1, "cancel this turn", None);
+    let task_path = task_root.join(task_id).join("task.json");
+    let workspace = task_root.join(task_id).join("workspace");
+    let worker = "bobr-task-261112120000-cancelled";
     let coordinator_dir = task_root.join(".coordinators/coordinator");
     fs::create_dir_all(&coordinator_dir).unwrap();
     fs::write(
@@ -270,19 +354,23 @@ async fn cancelled_controller_turn_clears_the_current_task() {
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
-        let initialize = receive(&mut stream).await;
-        send(
-            &mut stream,
-            json!({"jsonrpc":"2.0","id":initialize["id"],"result":{}}),
-        )
-        .await;
+        let mut opened = open_worker(&mut stream, &workspace, worker).await;
+        opened["result"]["message_count"] = json!(0);
+        send(&mut stream, opened).await;
         let prompt = receive(&mut stream).await;
         assert_eq!(prompt["method"], "session/prompt");
+        assert_eq!(prompt["params"]["session_id"], worker);
+        assert!(
+            prompt["params"]["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("TASK:\ncancel this turn")
+        );
         send(
             &mut stream,
             json!({"jsonrpc":"2.0","method":"session/update","params":{
                 "type":"turn_complete",
-                "session_id":"worker",
+                "session_id":worker,
                 "outcome":"cancelled",
                 "content":"cancelled by runtime"
             }}),
@@ -310,6 +398,8 @@ async fn cancelled_controller_turn_clears_the_current_task() {
     )
     .unwrap();
     assert_eq!(result["outcome"], "cancelled");
+    let saved: Value = serde_json::from_slice(&fs::read(task_path).unwrap()).unwrap();
+    assert_eq!(saved["worker_session_id"], worker);
     let state: Value =
         serde_json::from_slice(&fs::read(coordinator_dir.join("state.json")).unwrap()).unwrap();
     assert_eq!(state["current_task_id"], Value::Null);
@@ -320,7 +410,7 @@ async fn continue_rejects_another_coordinator() {
     let dir = tempdir().unwrap();
     let task_root = dir.path().join("tasks");
     let task_id = "261112120000.continued";
-    write_task(&task_root, task_id, 1, "first request");
+    write_task(&task_root, task_id, 1, "first request", Some("worker"));
     write_result(&task_root, task_id, 1, "first request");
     fs::write(dir.path().join("request.md"), "second request\n").unwrap();
 

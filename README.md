@@ -35,8 +35,12 @@ the file rather than interpolated into a shell command. ZeroClaw loads identity
 and instruction files from the configured `bobr_worker` workspace; the task
 workspace controls the worker's current directory and tool state.
 
-`continue` sends a follow-up request to the same worker session in the same
-workspace. Completed turns are kept as immutable `result.NNNN.json` files;
+`continue` reopens the same worker session in the same workspace before
+sending the follow-up. After a daemon restart, ZeroClaw restores the saved
+chat history. If the session is missing, its history is empty or its identity
+or workspace does not match, the follow-up is not sent.
+
+Completed turns are kept as immutable `result.NNNN.json` files;
 `result` returns the current terminal result, while `history` returns all
 completed turns in order. Task operations are limited to tasks owned by the
 current coordinator dialog.
@@ -74,7 +78,7 @@ status. `cancel` sends `SIGINT` to that unit first, waits for cooperative
 shutdown, and only then aborts the ZeroClaw session. Systemd uses `SIGKILL`
 after 30 seconds if the command does not stop.
 
-This project currently targets the ZeroClaw 0.8.6 local JSON-RPC interface.
+This project currently targets the ZeroClaw 0.9.1 local JSON-RPC interface.
 
 ## Development
 
