@@ -165,7 +165,7 @@ async fn failed_start_clears_the_new_current_task() {
     let task_root = dir.path().join("tasks");
     let coordinator = dir.path().join("coordinator");
     fs::create_dir(&coordinator).unwrap();
-    fs::write(coordinator.join("request.md"), "test request\n").unwrap();
+    fs::write(coordinator.join("request-fail.md"), "test request\n").unwrap();
     let systemd_run = dir.path().join("systemd-run");
     fs::write(&systemd_run, "#!/bin/sh\necho launch failed >&2\nexit 1\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -174,7 +174,7 @@ async fn failed_start_clears_the_new_current_task() {
     let output = Command::new(env!("CARGO_BIN_EXE_bobr-task"))
         .arg("start")
         .arg("start-failure")
-        .arg("request.md")
+        .arg("request-fail.md")
         .current_dir(&coordinator)
         .env("ZEROCLAW_SESSION_ID", "coordinator")
         .env("BOBR_TASK_ROOT", &task_root)
@@ -188,6 +188,7 @@ async fn failed_start_clears_the_new_current_task() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("systemd-run failed"));
+    assert!(!coordinator.join("request-fail.md").exists());
 
     let current = run(&task_root, &["current"]).await;
     assert!(current.status.success(), "{current:?}");
@@ -207,6 +208,7 @@ async fn failed_start_clears_the_new_current_task() {
     )
     .unwrap();
     assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["request"], "test request");
 }
 
 #[tokio::test]
@@ -215,7 +217,7 @@ async fn successful_start_selects_the_new_task() {
     let task_root = dir.path().join("tasks");
     let coordinator = dir.path().join("coordinator");
     fs::create_dir(&coordinator).unwrap();
-    fs::write(coordinator.join("request.md"), "test request\n").unwrap();
+    fs::write(coordinator.join("request-start.md"), "test request\n").unwrap();
     let systemd_run = dir.path().join("systemd-run");
     fs::write(&systemd_run, "#!/bin/sh\nexit 0\n").unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -224,7 +226,7 @@ async fn successful_start_selects_the_new_task() {
     let output = Command::new(env!("CARGO_BIN_EXE_bobr-task"))
         .arg("start")
         .arg("start-success")
-        .arg("request.md")
+        .arg("request-start.md")
         .current_dir(&coordinator)
         .env("ZEROCLAW_SESSION_ID", "coordinator")
         .env("BOBR_TASK_ROOT", &task_root)
@@ -238,6 +240,7 @@ async fn successful_start_selects_the_new_task() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let started: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!coordinator.join("request-start.md").exists());
 
     let state: Value = serde_json::from_slice(
         &fs::read(task_root.join(".coordinators/coordinator/state.json")).unwrap(),

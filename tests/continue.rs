@@ -131,11 +131,11 @@ async fn continue_advances_the_turn_and_starts_the_existing_task() {
 
     let coordinator = dir.path().join("coordinator");
     fs::create_dir(&coordinator).unwrap();
-    fs::write(coordinator.join("request.md"), "second request\n").unwrap();
+    fs::write(coordinator.join("request-next.md"), "second request\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_bobr-task"))
         .arg("continue")
         .arg(task_id)
-        .arg("request.md")
+        .arg("request-next.md")
         .current_dir(&coordinator)
         .env("ZEROCLAW_SESSION_ID", "coordinator")
         .env("ZEROCLAW_RPC_SOCKET", &socket)
@@ -155,6 +155,7 @@ async fn continue_advances_the_turn_and_starts_the_existing_task() {
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["task_id"], task_id);
     assert_eq!(response["turn"], 2);
+    assert!(!coordinator.join("request-next.md").exists());
     let task: Value =
         serde_json::from_slice(&fs::read(task_root.join(task_id).join("task.json")).unwrap())
             .unwrap();
@@ -412,12 +413,12 @@ async fn continue_rejects_another_coordinator() {
     let task_id = "261112120000.continued";
     write_task(&task_root, task_id, 1, "first request", Some("worker"));
     write_result(&task_root, task_id, 1, "first request");
-    fs::write(dir.path().join("request.md"), "second request\n").unwrap();
+    fs::write(dir.path().join("request-next.md"), "second request\n").unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_bobr-task"))
         .arg("continue")
         .arg(task_id)
-        .arg("request.md")
+        .arg("request-next.md")
         .current_dir(dir.path())
         .env("ZEROCLAW_SESSION_ID", "other-coordinator")
         .env("BOBR_TASK_ROOT", &task_root)
@@ -431,6 +432,7 @@ async fn continue_rejects_another_coordinator() {
 
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("another coordinator session"));
+    assert!(!dir.path().join("request-next.md").exists());
     let task: Value =
         serde_json::from_slice(&fs::read(task_root.join(task_id).join("task.json")).unwrap())
             .unwrap();

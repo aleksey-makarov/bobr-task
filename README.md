@@ -35,6 +35,12 @@ the file rather than interpolated into a shell command. ZeroClaw loads identity
 and instruction files from the configured `bobr_worker` workspace; the task
 workspace controls the worker's current directory and tool state.
 
+For each `start` or `continue`, write a fresh `request-*.md` file in the
+coordinator workspace root. The launcher removes it as soon as it reads a
+valid request, even if the command later fails. A removal failure only
+produces a warning. Invalid requests, other filenames and files in
+subdirectories are left alone.
+
 `continue` reopens the same worker session in the same workspace before
 sending the follow-up. After a daemon restart, ZeroClaw restores the saved
 chat history. If the session is missing, its history is empty or its identity

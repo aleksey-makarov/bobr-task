@@ -107,7 +107,7 @@ pub async fn start(label: &str, request_file: &Path) -> Result<()> {
     let config = Config::from_env()?;
     let coordinator_session_id = coordinator_session_id()?;
     let coordinator_workspace = env::current_dir().context("resolve coordinator workspace")?;
-    let request = read_request_file(&coordinator_workspace, request_file)?;
+    let request = take_request(&coordinator_workspace, request_file)?;
     let worker_base_path = worker_base_path()?;
 
     let store = TaskStore::new(&config.task_root)?;
@@ -150,7 +150,7 @@ pub async fn continue_task(task_ref: &str, request_file: &Path) -> Result<()> {
     let config = Config::from_env()?;
     let coordinator_session_id = coordinator_session_id()?;
     let coordinator_workspace = env::current_dir().context("resolve coordinator workspace")?;
-    let request = read_request_file(&coordinator_workspace, request_file)?;
+    let request = take_request(&coordinator_workspace, request_file)?;
     let worker_base_path = worker_base_path()?;
     let store = TaskStore::new(&config.task_root)?;
     let _coordinator_lock = store.lock_coordinator(&coordinator_session_id)?;
@@ -681,7 +681,7 @@ async fn summarize_task(
     })
 }
 
-fn read_request_file(coordinator_workspace: &Path, request_file: &Path) -> Result<String> {
+fn take_request(coordinator_workspace: &Path, request_file: &Path) -> Result<String> {
     if request_file.is_absolute()
         || request_file.components().any(|component| {
             matches!(
@@ -722,6 +722,17 @@ fn read_request_file(coordinator_workspace: &Path, request_file: &Path) -> Resul
     let request = request.trim();
     if request.is_empty() {
         bail!("request file '{}' is empty", resolved.display());
+    }
+
+    // Only the coordinator's top-level request-*.md files are disposable.
+    // Consume them before task validation or launch can fail.
+    if unresolved.parent() == Some(workspace.as_path())
+        && let Some(name) = unresolved.file_name().and_then(|name| name.to_str())
+        && name.starts_with("request-")
+        && name.ends_with(".md")
+        && let Err(error) = fs::remove_file(&unresolved)
+    {
+        eprintln!("warning: could not remove request file '{name}': {error}");
     }
     Ok(request.to_owned())
 }
@@ -768,19 +779,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_a_request_below_the_coordinator_workspace() {
+    fn only_consumes_top_level_temporary_requests() {
         let workspace = tempfile::tempdir().unwrap();
         fs::create_dir(workspace.path().join("requests")).unwrap();
-        fs::write(
-            workspace.path().join("requests/update-gzip.md"),
-            "  Update gzip and run its tests.\n",
-        )
-        .unwrap();
+        for name in [
+            "requests/request-update.md",
+            "AGENTS.md",
+            "request.md",
+            "request-test.txt",
+        ] {
+            let path = workspace.path().join(name);
+            fs::write(&path, "  Update gzip and run its tests.\n").unwrap();
+            assert_eq!(
+                take_request(workspace.path(), Path::new(name)).unwrap(),
+                "Update gzip and run its tests."
+            );
+            assert!(path.is_file());
+        }
+    }
 
-        assert_eq!(
-            read_request_file(workspace.path(), Path::new("requests/update-gzip.md")).unwrap(),
-            "Update gzip and run its tests."
-        );
+    #[test]
+    fn invalid_requests_are_not_consumed() {
+        let workspace = tempfile::tempdir().unwrap();
+        let name = Path::new("request-invalid.md");
+        let path = workspace.path().join(name);
+        for bytes in [b" \n".as_slice(), b"\xff"] {
+            fs::write(&path, bytes).unwrap();
+            assert!(take_request(workspace.path(), name).is_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]
@@ -788,8 +815,8 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::NamedTempFile::new().unwrap();
 
-        assert!(read_request_file(workspace.path(), outside.path()).is_err());
-        assert!(read_request_file(workspace.path(), Path::new("../request.md")).is_err());
+        assert!(take_request(workspace.path(), outside.path()).is_err());
+        assert!(take_request(workspace.path(), Path::new("../request.md")).is_err());
     }
 
     #[test]
@@ -798,9 +825,12 @@ mod tests {
 
         let workspace = tempfile::tempdir().unwrap();
         fs::write(workspace.path().join("real.md"), "task").unwrap();
-        symlink("real.md", workspace.path().join("request.md")).unwrap();
+        let name = Path::new("request-link.md");
+        symlink("real.md", workspace.path().join(name)).unwrap();
 
-        assert!(read_request_file(workspace.path(), Path::new("request.md")).is_err());
+        assert!(take_request(workspace.path(), name).is_err());
+        assert!(workspace.path().join(name).is_symlink());
+        assert!(workspace.path().join("real.md").is_file());
     }
 
     #[test]
