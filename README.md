@@ -1,5 +1,7 @@
 # bobr-task
 
+> DEPRECATED
+
 `bobr-task` launches Bobr maintenance tasks from a ZeroClaw coordinator. Each
 task receives its own `workspace/` directory, environment, and `bobr_worker`
 session; that directory is both the worker's current directory and its home.
